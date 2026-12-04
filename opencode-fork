@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Launch an installed OpenCode fork or replace it with a verified local build."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def sha256(path: Path) -> str:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"expected a regular file: {path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fork_version(binary: Path, channel: str) -> tuple[int, ...]:
+    reported = subprocess.check_output(
+        [binary, "--version"], text=True, timeout=15
+    ).strip()
+    reported = reported.removeprefix("opencode ").removeprefix("v")
+    match = re.fullmatch(
+        rf"([0-9]+)\.([0-9]+)\.([0-9]+)-{re.escape(channel)}-([0-9]{{8}})([0-9]{{3,4}})",
+        reported,
+    )
+    if match is None:
+        raise ValueError(f"{binary.name} did not report a version in the {channel!r} channel")
+    return tuple(map(int, match.groups()))
+
+
+def backup_path(binary: Path, digest: str) -> Path:
+    return binary.with_name(f"{binary.name}.prev-{digest}")
+
+
+def replace_binary(
+    binary: Path,
+    staged: Path,
+    previous: str,
+    expected: str,
+    channel: str,
+    version: tuple[int, ...],
+) -> Path:
+    if sha256(binary) != previous:
+        raise ValueError("installed binary changed during staging")
+    backup = backup_path(binary, previous)
+    try:
+        os.link(binary, backup, follow_symlinks=False)
+    except FileExistsError:
+        pass
+    if sha256(backup) != previous:
+        raise ValueError("previous-build file has unexpected bytes")
+
+    candidate_info = staged.stat()
+    try:
+        os.replace(staged, binary)
+        if sha256(binary) != expected or fork_version(binary, channel) != version:
+            raise ValueError("installed binary failed readback")
+    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+        if staged.exists():
+            raise
+        try:
+            if not os.path.samestat(binary.lstat(), candidate_info):
+                raise ValueError("installed path changed after replacement")
+            if sha256(backup) != previous:
+                raise ValueError("previous-build file changed after replacement")
+            restore = staged.with_name("restore")
+            os.link(backup, restore, follow_symlinks=False)
+            os.replace(restore, binary)
+            if sha256(binary) != previous:
+                raise ValueError("restored binary failed readback")
+        except (OSError, ValueError) as error:
+            raise ValueError(f"automatic restore failed: {error}. Previous build: {backup}") from error
+        print("Restored the previous build after installation failed.", file=sys.stderr)
+        raise
+    return backup
+
+
+def update(binary: Path, command: str, args: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog=f"opencode-fork {command}",
+        description="Verify and install a local OpenCode fork binary.",
+    )
+    if command == "upgrade":
+        parser.add_argument("--artifact", required=True, type=Path, help="Local fork executable")
+    parser.add_argument("--channel", required=True, help="Fork channel embedded in the version")
+    parser.add_argument("--sha256", required=True, help="Trusted digest of the build to install")
+    parser.add_argument("--dry-run", action="store_true", help="Verify the candidate without replacing the binary")
+    options = parser.parse_args(args)
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", options.channel):
+        parser.error("--channel must contain lowercase letters or digits separated by hyphens")
+    if not re.fullmatch(r"[0-9a-f]{64}", options.sha256):
+        parser.error("--sha256 must be a lowercase 64-character hex digest")
+    if sys.platform != "darwin":
+        raise ValueError("updates require Apple Silicon macOS")
+
+    lock_path = binary.with_name(f".{binary.name}.fork-update.lock")
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = sha256(binary)
+        if previous == options.sha256 and command == "rollback":
+            print("OpenCode fork is already at the requested digest.")
+            return
+        # A broken current executable must not prevent intentional recovery.
+        installed_version = fork_version(binary, options.channel) if command == "upgrade" else None
+        with tempfile.TemporaryDirectory(prefix=".fork-update-", dir=binary.parent) as directory:
+            staged = Path(directory) / "opencode"
+            if command == "upgrade":
+                artifact = options.artifact.expanduser()
+                if not stat.S_ISREG(artifact.stat().st_mode):
+                    raise ValueError("artifact must be a regular file")
+                shutil.copy2(artifact, staged)
+                staged.chmod(0o755)
+            else:
+                backup = backup_path(binary, options.sha256)
+                os.link(backup, staged, follow_symlinks=False)
+            if sha256(staged) != options.sha256:
+                raise ValueError("candidate does not match the trusted SHA-256")
+            subprocess.run(
+                ["/usr/bin/codesign", "--verify", "--strict", staged], check=True, timeout=15
+            )
+            arch = subprocess.check_output(
+                ["/usr/bin/lipo", "-archs", staged], text=True, timeout=15
+            ).strip()
+            if arch != "arm64":
+                raise ValueError(f"expected a thin arm64 binary, found {arch!r}")
+            candidate_version = fork_version(staged, options.channel)
+            if previous == options.sha256:
+                print("OpenCode fork is already at the requested digest.")
+                return
+            if installed_version is not None and candidate_version <= installed_version:
+                raise ValueError("candidate version must be newer than the installed fork")
+            if options.dry_run:
+                print(f"Verified candidate for {command}. Installed binary was not changed.")
+                return
+
+            backup = replace_binary(
+                binary, staged, previous, options.sha256, options.channel, candidate_version
+            )
+            print(f"Installed SHA-256: {options.sha256}")
+            print(f"Previous SHA-256: {previous}")
+            print(f"Previous build: {backup}")
+
+
+def main() -> None:
+    binary = Path(os.environ.get("OPENCODE_FORK_BINARY", "~/.opencode/bin/opencode")).expanduser().absolute()
+    args = sys.argv[1:]
+    command_index = 0
+    while command_index < len(args):
+        flag = args[command_index]
+        if flag == "--log-level" and command_index + 1 < len(args):
+            command_index += 2
+        elif flag == "--print-logs" or flag.startswith("--log-level="):
+            command_index += 1
+        else:
+            break
+    command = args[command_index] if command_index < len(args) else ""
+    try:
+        if command in ("upgrade", "update", "rollback"):
+            operation = "upgrade" if command == "update" else command
+            update(binary, operation, args[command_index + 1:])
+        else:
+            os.environ["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+            os.execv(binary, [str(binary), *args])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"opencode-fork: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
